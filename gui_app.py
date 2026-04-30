@@ -1,706 +1,1061 @@
 import tkinter as tk
 from tkinter import ttk, messagebox
 import threading
+import queue
 import time
 import copy
 
-from config import (
-    SINGLE_PULL_COST, TEN_PULL_COST, MAX_TEAM_SIZE,
-    RARITY_CONFIG, ENEMY_TEMPLATE, DIFFICULTY_NAMES
-)
+from ui_styles import COLORS, FONTS, RARITY_COLORS, RARITY_NAMES, DIFFICULTY_DISPLAY
 from player import Player
 from gacha import GachaSystem
 from battle import BattleSystem
+from config import (
+    SINGLE_PULL_COST, TEN_PULL_COST, MAX_TEAM_SIZE, CHARACTERS
+)
 
 
-RARITY_COLORS = {
-    'SSR': '#FF69B4',
-    'SR': '#40E0D0',
-    'R': '#90EE90',
-    'N': '#D3D3D3'
-}
+class RoundedWidget:
+    @staticmethod
+    def create_rounded_rect(canvas, x1, y1, x2, y2, radius=20, **kwargs):
+        points = [
+            x1+radius, y1,
+            x2-radius, y1,
+            x2, y1,
+            x2, y1+radius,
+            x2, y2-radius,
+            x2, y2,
+            x2-radius, y2,
+            x1+radius, y2,
+            x1, y2,
+            x1, y2-radius,
+            x1, y1+radius,
+            x1, y1,
+        ]
+        return canvas.create_polygon(points, **kwargs, smooth=True)
 
-RARITY_BG_COLORS = {
-    'SSR': '#4B0082',
-    'SR': '#006666',
-    'R': '#004400',
-    'N': '#333333'
-}
+
+class HPRect:
+    def __init__(self, canvas, x, y, width, height, max_hp, is_player=True):
+        self.canvas = canvas
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+        self.max_hp = max_hp
+        self.current_hp = max_hp
+        self.is_player = is_player
+        
+        self.bg_rect = canvas.create_rectangle(
+            x, y, x + width, y + height,
+            fill=COLORS['bg_dark'], outline=COLORS['text_dark'], width=1
+        )
+        
+        self.hp_rect = canvas.create_rectangle(
+            x + 2, y + 2, x + width - 2, y + height - 2,
+            fill=self._get_hp_color(), outline=''
+        )
+        
+        self.hp_text = canvas.create_text(
+            x + width / 2, y + height / 2,
+            text=f"{self.current_hp}/{self.max_hp}",
+            fill='white', font=FONTS['small']
+        )
+    
+    def _get_hp_color(self):
+        if self.max_hp == 0:
+            return COLORS['hp_green']
+        percent = self.current_hp / self.max_hp
+        if percent > 0.6:
+            return COLORS['hp_green']
+        elif percent > 0.3:
+            return COLORS['hp_yellow']
+        else:
+            return COLORS['hp_red']
+    
+    def update_hp(self, current_hp, max_hp=None):
+        if max_hp:
+            self.max_hp = max_hp
+        self.current_hp = current_hp
+        
+        hp_width = max(0, (self.current_hp / self.max_hp) * (self.width - 4))
+        
+        self.canvas.coords(
+            self.hp_rect,
+            self.x + 2, self.y + 2,
+            self.x + 2 + hp_width, self.y + self.height - 2
+        )
+        self.canvas.itemconfig(self.hp_rect, fill=self._get_hp_color())
+        self.canvas.itemconfig(
+            self.hp_text,
+            text=f"{max(0, self.current_hp)}/{self.max_hp}"
+        )
 
 
-class GachaBattleApp:
+class CharacterCard:
+    def __init__(self, parent, character, x, y, size=120, callback=None, is_enemy=False):
+        self.parent = parent
+        self.character = character
+        self.x = x
+        self.y = y
+        self.size = size
+        self.callback = callback
+        self.is_enemy = is_enemy
+        
+        self.rarity_color = RARITY_COLORS.get(character.rarity, COLORS['text_dark'])
+        if is_enemy:
+            self.rarity_color = COLORS['enemy_red']
+        
+        self._draw()
+    
+    def _draw(self):
+        bg_color = COLORS['bg_medium']
+        
+        self.bg = RoundedWidget.create_rounded_rect(
+            self.parent,
+            self.x, self.y,
+            self.x + self.size, self.y + self.size + 60,
+            radius=15,
+            fill=bg_color, outline=self.rarity_color, width=2
+        )
+        
+        self.name_bg = RoundedWidget.create_rounded_rect(
+            self.parent,
+            self.x + 10, self.y + self.size - 5,
+            self.x + self.size - 10, self.y + self.size + 25,
+            radius=8,
+            fill=self.rarity_color, outline=''
+        )
+        
+        self.name_text = self.parent.create_text(
+            self.x + self.size / 2, self.y + self.size + 10,
+            text=self.character.name,
+            fill='white', font=FONTS['normal_bold']
+        )
+        
+        rarity_text = RARITY_NAMES.get(self.character.rarity, self.character.rarity)
+        if self.is_enemy:
+            rarity_text = f"Lv.{getattr(self.character, 'level', 1)}"
+        
+        self.rarity_text = self.parent.create_text(
+            self.x + self.size / 2, self.y + self.size + 40,
+            text=rarity_text,
+            fill=self.rarity_color, font=FONTS['small']
+        )
+        
+        if hasattr(self.character, 'current_hp'):
+            hp_percent = self.character.current_hp / self.character.max_hp
+            hp_color = COLORS['hp_green'] if hp_percent > 0.5 else (COLORS['hp_yellow'] if hp_percent > 0.25 else COLORS['hp_red'])
+            
+            self.hp_bg = self.parent.create_rectangle(
+                self.x + 15, self.y + self.size + 50,
+                self.x + self.size - 15, self.y + self.size + 60,
+                fill=COLORS['bg_dark'], outline=''
+            )
+            
+            self.hp_fill = self.parent.create_rectangle(
+                self.x + 15, self.y + self.size + 50,
+                self.x + 15 + (self.size - 30) * hp_percent, self.y + self.size + 60,
+                fill=hp_color, outline=''
+            )
+        
+        if self.callback:
+            self.parent.tag_bind(self.bg, '<Button-1>', lambda e: self.callback(self.character))
+            self.parent.tag_bind(self.name_bg, '<Button-1>', lambda e: self.callback(self.character))
+            self.parent.tag_bind(self.name_text, '<Button-1>', lambda e: self.callback(self.character))
+
+
+class GachaCard:
+    def __init__(self, parent, x, y, size=140):
+        self.parent = parent
+        self.x = x
+        self.y = y
+        self.size = size
+        self.character = None
+        self.revealed = False
+        
+        self._draw_back()
+    
+    def _draw_back(self):
+        self.bg = RoundedWidget.create_rounded_rect(
+            self.parent,
+            self.x, self.y,
+            self.x + self.size, self.y + self.size + 50,
+            radius=15,
+            fill=COLORS['accent'], outline=COLORS['gold'], width=3
+        )
+        
+        self.question = self.parent.create_text(
+            self.x + self.size / 2, self.y + self.size / 2,
+            text="?",
+            fill='white', font=('Microsoft YaHei UI', 48, 'bold')
+        )
+        
+        self.hint = self.parent.create_text(
+            self.x + self.size / 2, self.y + self.size + 25,
+            text="点击揭晓",
+            fill='white', font=FONTS['small']
+        )
+    
+    def reveal(self, character, callback=None):
+        self.character = character
+        self.revealed = True
+        
+        self.parent.delete(self.bg)
+        self.parent.delete(self.question)
+        self.parent.delete(self.hint)
+        
+        rarity_color = RARITY_COLORS.get(character.rarity, COLORS['text_dark'])
+        
+        self.bg = RoundedWidget.create_rounded_rect(
+            self.parent,
+            self.x, self.y,
+            self.x + self.size, self.y + self.size + 50,
+            radius=15,
+            fill=COLORS['bg_medium'], outline=rarity_color, width=3
+        )
+        
+        self.name_bg = RoundedWidget.create_rounded_rect(
+            self.parent,
+            self.x + 10, self.y + self.size - 10,
+            self.x + self.size - 10, self.y + self.size + 35,
+            radius=8,
+            fill=rarity_color, outline=''
+        )
+        
+        self.name_text = self.parent.create_text(
+            self.x + self.size / 2, self.y + self.size + 12,
+            text=character.name,
+            fill='white', font=FONTS['normal_bold']
+        )
+        
+        self.rarity_text = self.parent.create_text(
+            self.x + self.size / 2, self.y + 15,
+            text=f"[{RARITY_NAMES.get(character.rarity, character.rarity)}]",
+            fill=rarity_color, font=FONTS['small']
+        )
+        
+        self.stats_text = self.parent.create_text(
+            self.x + self.size / 2, self.y + self.size / 2,
+            text=f"HP:{character.max_hp}\nATK:{character.atk}\nDEF:{character.defense}\nSPD:{character.speed}",
+            fill=COLORS['text'], font=FONTS['small'], justify='center'
+        )
+        
+        if callback:
+            self.parent.tag_bind(self.bg, '<Button-1>', lambda e: callback(character))
+
+
+class MainApp:
     def __init__(self, root):
         self.root = root
         self.root.title("抽卡对战游戏")
-        self.root.geometry("900x700")
-        self.root.minsize(800, 600)
+        self.root.geometry("1100x750")
+        self.root.minsize(1000, 650)
+        self.root.configure(bg=COLORS['bg_dark'])
         
         self.player = Player.load()
         self.gacha = GachaSystem()
+        self.message_queue = queue.Queue()
         
-        self.current_frame = None
-        self.create_menu_bar()
-        self.show_main_menu()
+        self.current_page = None
+        self.pages = {}
         
-        self.battle_running = False
-
-    def create_menu_bar(self):
-        menubar = tk.Menu(self.root)
-        self.root.config(menu=menubar)
+        self._setup_styles()
+        self._create_top_bar()
+        self._create_main_container()
         
-        game_menu = tk.Menu(menubar, tearoff=0)
-        menubar.add_cascade(label="游戏", menu=game_menu)
-        game_menu.add_command(label="保存游戏", command=self.save_game)
-        game_menu.add_separator()
-        game_menu.add_command(label="返回主菜单", command=self.show_main_menu)
-        game_menu.add_separator()
-        game_menu.add_command(label="退出", command=self.root.quit)
+        self.show_page('main_menu')
         
-        help_menu = tk.Menu(menubar, tearoff=0)
-        menubar.add_cascade(label="帮助", menu=help_menu)
-        help_menu.add_command(label="关于", command=self.show_about)
-
-    def save_game(self):
-        if self.player.save():
-            messagebox.showinfo("提示", "游戏已保存！")
-        else:
-            messagebox.showerror("错误", "保存失败！")
-
-    def show_about(self):
-        messagebox.showinfo("关于", "抽卡对战游戏 v1.0\n\n一款带保底机制的抽卡回合制战斗游戏")
-
-    def clear_frame(self):
-        if self.current_frame:
-            self.current_frame.destroy()
-        self.current_frame = tk.Frame(self.root)
-        self.current_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
-
-    def show_main_menu(self):
-        self.clear_frame()
+        self._process_queue()
+    
+    def _setup_styles(self):
+        style = ttk.Style()
+        style.theme_use('clam')
         
-        header = tk.Label(self.current_frame, text="🎮 抽卡对战游戏 🎮", font=("Arial", 24, "bold"))
-        header.pack(pady=20)
+        style.configure('TFrame', background=COLORS['bg_dark'])
+        style.configure('TLabel', background=COLORS['bg_dark'], foreground=COLORS['text'], font=FONTS['normal'])
+        style.configure('Title.TLabel', font=FONTS['title'], foreground=COLORS['gold'])
+        style.configure('Heading.TLabel', font=FONTS['heading'], foreground=COLORS['text'])
+        style.configure('Accent.TLabel', foreground=COLORS['accent'], font=FONTS['normal_bold'])
         
-        resource_frame = tk.LabelFrame(self.current_frame, text="资源信息", font=("Arial", 12, "bold"), padx=20, pady=10)
-        resource_frame.pack(pady=10)
+        style.configure('TButton', 
+                       background=COLORS['bg_light'],
+                       foreground='white',
+                       font=FONTS['button_normal'],
+                       borderwidth=0,
+                       padding=10)
+        style.map('TButton',
+                 background=[('active', COLORS['accent_hover']), ('pressed', COLORS['accent'])])
         
-        tk.Label(resource_frame, text=f"💎 宝石: {self.player.gems}", font=("Arial", 12)).grid(row=0, column=0, padx=20)
-        tk.Label(resource_frame, text=f"💰 金币: {self.player.gold}", font=("Arial", 12)).grid(row=0, column=1, padx=20)
-        tk.Label(resource_frame, text=f"⚔️ 战绩: {self.player.wins}胜/{self.player.battles_fought}战", font=("Arial", 12)).grid(row=0, column=2, padx=20)
+        style.configure('Accent.TButton',
+                       background=COLORS['accent'],
+                       font=FONTS['button_large'],
+                       padding=15)
+        style.map('Accent.TButton',
+                 background=[('active', COLORS['accent_hover'])])
         
-        team_frame = tk.LabelFrame(self.current_frame, text=f"当前队伍 ({len(self.player.team)}/{MAX_TEAM_SIZE})", font=("Arial", 12, "bold"), padx=20, pady=10)
-        team_frame.pack(pady=10, fill=tk.X)
+        style.configure('Card.TFrame',
+                       background=COLORS['bg_medium'],
+                       relief='raised',
+                       borderwidth=2)
         
-        if self.player.team:
-            for i, char in enumerate(self.player.team):
-                color = RARITY_COLORS.get(char.rarity, 'black')
-                char_frame = tk.Frame(team_frame, relief=tk.GROOVE, bd=2, bg=RARITY_BG_COLORS.get(char.rarity, 'white'))
-                char_frame.pack(side=tk.LEFT, padx=5, pady=5)
-                
-                tk.Label(char_frame, text=f"[{char.rarity}]", fg=color, font=("Arial", 10, "bold"), bg=RARITY_BG_COLORS.get(char.rarity, 'white')).pack()
-                tk.Label(char_frame, text=char.name, fg='white', font=("Arial", 11, "bold"), bg=RARITY_BG_COLORS.get(char.rarity, 'white')).pack()
-                tk.Label(char_frame, text=f"ATK:{char.atk} DEF:{char.defense} SPD:{char.speed}", fg='white', font=("Arial", 9), bg=RARITY_BG_COLORS.get(char.rarity, 'white')).pack()
-        else:
-            tk.Label(team_frame, text="队伍为空，请先组建队伍", fg='gray', font=("Arial", 11)).pack(pady=10)
+        style.configure('Vertical.TScrollbar',
+                       background=COLORS['bg_medium'],
+                       troughcolor=COLORS['bg_dark'],
+                       bordercolor=COLORS['bg_dark'],
+                       arrowcolor=COLORS['text'])
+    
+    def _create_top_bar(self):
+        self.top_bar = tk.Frame(self.root, bg=COLORS['bg_medium'], height=60)
+        self.top_bar.pack(fill='x', side='top')
+        self.top_bar.pack_propagate(False)
         
-        btn_frame = tk.Frame(self.current_frame)
-        btn_frame.pack(pady=30)
+        self.title_label = tk.Label(
+            self.top_bar, text="⚔️ 抽卡对战游戏 ⚔️",
+            font=FONTS['game_title'],
+            fg=COLORS['gold'], bg=COLORS['bg_medium']
+        )
+        self.title_label.place(relx=0.5, rely=0.5, anchor='center')
         
-        btn_style = {"font": ("Arial", 14, "bold"), "width": 15, "height": 2}
+        self.resources_frame = tk.Frame(self.top_bar, bg=COLORS['bg_medium'])
+        self.resources_frame.pack(side='right', padx=20)
         
-        tk.Button(btn_frame, text="🎰 抽卡", command=self.show_gacha_menu, **btn_style, bg='#FFD700').grid(row=0, column=0, padx=10, pady=10)
-        tk.Button(btn_frame, text="👥 队伍", command=self.show_team_menu, **btn_style, bg='#87CEEB').grid(row=0, column=1, padx=10, pady=10)
-        tk.Button(btn_frame, text="⚔️ 战斗", command=self.show_battle_menu, **btn_style, bg='#FF6B6B').grid(row=0, column=2, padx=10, pady=10)
-        tk.Button(btn_frame, text="📚 收藏", command=self.show_collection, **btn_style, bg='#98FB98').grid(row=1, column=0, padx=10, pady=10)
-        tk.Button(btn_frame, text="💾 保存", command=self.save_game, **btn_style, bg='#DDA0DD').grid(row=1, column=1, padx=10, pady=10)
-
-    def show_gacha_menu(self):
-        self.clear_frame()
+        self.gems_label = tk.Label(
+            self.resources_frame, text="💎 0",
+            font=FONTS['heading'],
+            fg=COLORS['success'], bg=COLORS['bg_medium']
+        )
+        self.gems_label.pack(side='left', padx=10)
         
-        header = tk.Label(self.current_frame, text="🎰 抽卡系统 🎰", font=("Arial", 20, "bold"))
-        header.pack(pady=15)
+        self.gold_label = tk.Label(
+            self.resources_frame, text="🪙 0",
+            font=FONTS['heading'],
+            fg=COLORS['gold'], bg=COLORS['bg_medium']
+        )
+        self.gold_label.pack(side='left', padx=10)
         
-        resource_frame = tk.Frame(self.current_frame)
-        resource_frame.pack(pady=5)
-        tk.Label(resource_frame, text=f"💎 当前宝石: {self.player.gems}", font=("Arial", 12, "bold")).pack()
+        self.update_resources()
+    
+    def _create_main_container(self):
+        self.main_container = tk.Frame(self.root, bg=COLORS['bg_dark'])
+        self.main_container.pack(fill='both', expand=True, padx=20, pady=20)
+    
+    def update_resources(self):
+        self.gems_label.config(text=f"💎 {self.player.gems:>6,}")
+        self.gold_label.config(text=f"🪙 {self.player.gold:>6,}")
+    
+    def show_page(self, page_name):
+        for widget in self.main_container.winfo_children():
+            widget.destroy()
         
-        pity_frame = tk.LabelFrame(self.current_frame, text="保底进度", font=("Arial", 11, "bold"), padx=10, pady=10)
-        pity_frame.pack(pady=10)
+        self.current_page = page_name
         
-        self.pity_labels = {}
-        for rarity in ['SSR', 'SR']:
-            config = RARITY_CONFIG[rarity]
-            counter = self.gacha.pity_counters[rarity]
-            remaining = config['hard_pity'] - counter if config['hard_pity'] > 0 else 0
-            actual_rate = self.gacha.get_actual_rate(rarity) * 100
-            
-            frame = tk.Frame(pity_frame)
-            frame.pack(side=tk.LEFT, padx=20)
-            tk.Label(frame, text=f"{rarity}", font=("Arial", 12, "bold"), fg=RARITY_COLORS[rarity]).pack()
-            lbl = tk.Label(frame, text=f"已抽{counter}次 | 概率{actual_rate:.0f}% | 保底剩余{remaining}次", font=("Arial", 10))
-            lbl.pack()
-            self.pity_labels[rarity] = lbl
+        if page_name == 'main_menu':
+            self._show_main_menu()
+        elif page_name == 'gacha':
+            self._show_gacha_page()
+        elif page_name == 'team':
+            self._show_team_page()
+        elif page_name == 'battle':
+            self._show_battle_select_page()
+        elif page_name == 'collection':
+            self._show_collection_page()
+    
+    def _show_main_menu(self):
+        center_frame = tk.Frame(self.main_container, bg=COLORS['bg_dark'])
+        center_frame.place(relx=0.5, rely=0.5, anchor='center')
         
-        self.result_text = tk.Text(self.current_frame, height=15, width=80, font=("Arial", 10))
-        self.result_text.pack(pady=10)
+        stats_frame = tk.Frame(center_frame, bg=COLORS['bg_medium'])
+        stats_frame.pack(fill='x', pady=20)
         
-        btn_frame = tk.Frame(self.current_frame)
-        btn_frame.pack(pady=15)
+        tk.Label(stats_frame, text=f"📊 战斗记录: {self.player.wins}胜 / {self.player.battles_fought}战",
+                font=FONTS['heading'], fg=COLORS['text'], bg=COLORS['bg_medium']).pack(pady=10)
         
-        tk.Button(btn_frame, text=f"单抽 ({SINGLE_PULL_COST}💎)", command=lambda: self.do_single_pull(), 
-                  font=("Arial", 14, "bold"), width=18, height=2, bg='#FFD700').pack(side=tk.LEFT, padx=10)
-        tk.Button(btn_frame, text=f"十连抽 ({TEN_PULL_COST}💎)\n保底SR以上", command=lambda: self.do_ten_pull(), 
-                  font=("Arial", 14, "bold"), width=18, height=2, bg='#FF69B4').pack(side=tk.LEFT, padx=10)
+        char_count = len(self.player.characters)
+        team_count = len(self.player.team)
+        tk.Label(stats_frame, text=f"🎴 角色: {char_count}个 | 队伍: {team_count}/{MAX_TEAM_SIZE}",
+                font=FONTS['normal'], fg=COLORS['text_dark'], bg=COLORS['bg_medium']).pack(pady=5)
         
-        tk.Button(self.current_frame, text="← 返回主菜单", command=self.show_main_menu, font=("Arial", 12)).pack(pady=10)
-
-    def update_pity_display(self):
-        for rarity in ['SSR', 'SR']:
-            config = RARITY_CONFIG[rarity]
-            counter = self.gacha.pity_counters[rarity]
-            remaining = config['hard_pity'] - counter if config['hard_pity'] > 0 else 0
-            actual_rate = self.gacha.get_actual_rate(rarity) * 100
-            
-            if rarity in self.pity_labels:
-                self.pity_labels[rarity].config(
-                    text=f"已抽{counter}次 | 概率{actual_rate:.0f}% | 保底剩余{remaining}次"
-                )
-
-    def display_character_result(self, character, is_ten_pull=False, idx=0):
-        color = RARITY_COLORS.get(character.rarity, 'black')
+        buttons_frame = tk.Frame(center_frame, bg=COLORS['bg_dark'])
+        buttons_frame.pack(pady=30)
         
-        if is_ten_pull:
-            prefix = f"[{idx+1}] "
-        else:
-            prefix = ""
+        buttons = [
+            ("🎰 抽卡系统", 'gacha', COLORS['accent']),
+            ("👥 队伍管理", 'team', COLORS['player_blue']),
+            ("⚔️ 开始战斗", 'battle', COLORS['error']),
+            ("📚 角色收藏", 'collection', COLORS['success']),
+        ]
         
-        self.result_text.insert(tk.END, f"\n{prefix}", 'normal')
-        self.result_text.insert(tk.END, f"[{character.rarity}] ", f'rarity_{character.rarity}')
-        self.result_text.insert(tk.END, f"{character.name}\n", f'name_{character.rarity}')
-        self.result_text.insert(tk.END, f"    HP:{character.max_hp} ATK:{character.atk} DEF:{character.defense} SPD:{character.speed}\n", 'normal')
-        self.result_text.insert(tk.END, f"    技能: {character.skill_name} - {character.skill_effect}\n", 'skill')
+        for i, (text, page, color) in enumerate(buttons):
+            btn = tk.Button(
+                buttons_frame,
+                text=text,
+                font=FONTS['button_large'],
+                bg=color,
+                fg='white',
+                activebackground=COLORS['accent_hover'],
+                activeforeground='white',
+                width=18,
+                height=2,
+                relief='flat',
+                cursor='hand2',
+                command=lambda p=page: self.show_page(p)
+            )
+            btn.grid(row=i, column=0, pady=10)
         
-        self.result_text.tag_config(f'rarity_{character.rarity}', foreground=color, font=("Arial", 11, "bold"))
-        self.result_text.tag_config(f'name_{character.rarity}', foreground=color, font=("Arial", 13, "bold"))
-        self.result_text.tag_config('skill', foreground='#888888', font=("Arial", 9))
+        back_btn = tk.Button(
+            center_frame,
+            text="💾 保存并退出",
+            font=FONTS['normal'],
+            bg=COLORS['bg_medium'],
+            fg=COLORS['text'],
+            width=20,
+            relief='flat',
+            cursor='hand2',
+            command=self._save_and_exit
+        )
+        back_btn.pack(pady=20)
+    
+    def _save_and_exit(self):
+        self.player.save()
+        self.root.destroy()
+    
+    def _show_gacha_page(self):
+        main_frame = tk.Frame(self.main_container, bg=COLORS['bg_dark'])
+        main_frame.pack(fill='both', expand=True)
         
-        self.result_text.see(tk.END)
-
-    def do_single_pull(self):
+        info_frame = tk.Frame(main_frame, bg=COLORS['bg_medium'])
+        info_frame.pack(fill='x', pady=(0, 10))
+        
+        tk.Label(info_frame, text="🎰 抽卡系统", font=FONTS['title'],
+                fg=COLORS['gold'], bg=COLORS['bg_medium']).pack(pady=10)
+        
+        pity_frame = tk.Frame(info_frame, bg=COLORS['bg_medium'])
+        pity_frame.pack(pady=5)
+        
+        pity_info = self.gacha.get_pity_info()
+        tk.Label(pity_frame, text=pity_info, font=FONTS['normal'],
+                fg=COLORS['text'], bg=COLORS['bg_medium'], justify='left').pack()
+        
+        self.gacha_results_frame = tk.Frame(main_frame, bg=COLORS['bg_dark'])
+        self.gacha_results_frame.pack(fill='both', expand=True, pady=10)
+        
+        result_canvas = tk.Canvas(self.gacha_results_frame, bg=COLORS['bg_dark'], highlightthickness=0)
+        result_canvas.pack(fill='both', expand=True)
+        self.gacha_canvas = result_canvas
+        
+        result_canvas.create_text(550, 200, text="进行抽卡来获得新角色！", 
+                                   fill=COLORS['text_dark'], font=FONTS['subtitle'])
+        
+        buttons_frame = tk.Frame(main_frame, bg=COLORS['bg_medium'])
+        buttons_frame.pack(fill='x', pady=10)
+        
+        btn_container = tk.Frame(buttons_frame, bg=COLORS['bg_medium'])
+        btn_container.pack(pady=15)
+        
+        tk.Button(
+            btn_container,
+            text=f"单抽 (💎 {SINGLE_PULL_COST})",
+            font=FONTS['button_large'],
+            bg=COLORS['player_blue'],
+            fg='white',
+            width=18,
+            height=2,
+            relief='flat',
+            cursor='hand2',
+            command=self._do_single_pull
+        ).pack(side='left', padx=20)
+        
+        tk.Button(
+            btn_container,
+            text=f"十连抽 (💎 {TEN_PULL_COST})\n[保底SR以上]",
+            font=FONTS['button_large'],
+            bg=COLORS['accent'],
+            fg='white',
+            width=18,
+            height=2,
+            relief='flat',
+            cursor='hand2',
+            command=self._do_ten_pull
+        ).pack(side='left', padx=20)
+        
+        tk.Button(
+            main_frame,
+            text="← 返回主菜单",
+            font=FONTS['normal'],
+            bg=COLORS['bg_medium'],
+            fg=COLORS['text'],
+            width=15,
+            relief='flat',
+            cursor='hand2',
+            command=lambda: self.show_page('main_menu')
+        ).pack(pady=10)
+    
+    def _do_single_pull(self):
         if self.player.gems < SINGLE_PULL_COST:
-            messagebox.showerror("错误", f"宝石不足！需要 {SINGLE_PULL_COST} 宝石")
+            messagebox.showwarning("宝石不足", f"需要 {SINGLE_PULL_COST} 宝石进行单抽！")
             return
-        
-        self.result_text.delete(1.0, tk.END)
-        self.result_text.insert(tk.END, "🎲 正在抽取...\n", 'normal')
-        self.root.update()
-        time.sleep(0.3)
         
         result, info = self.gacha.single_pull(self.player)
+        self.update_resources()
         self.player.save()
         
-        self.result_text.delete(1.0, tk.END)
-        self.result_text.insert(tk.END, "✨ 抽卡结果 ✨\n\n", 'header')
-        self.result_text.tag_config('header', font=("Arial", 12, "bold"))
+        self.gacha_canvas.delete('all')
         
-        self.display_character_result(result)
+        card = GachaCard(self.gacha_canvas, 480, 80, size=160)
         
-        self.result_text.insert(tk.END, f"\n{'='*50}\n", 'sep')
-        self.result_text.insert(tk.END, f"{info}\n", 'info')
-        self.result_text.tag_config('sep', foreground='#888888')
-        self.result_text.tag_config('info', foreground='#666666')
+        def reveal_single():
+            card.reveal(result)
+            self.gacha_canvas.create_text(560, 380, text=info, 
+                                          fill=COLORS['text'], font=FONTS['normal'], justify='center')
         
-        self.update_pity_display()
-        self.show_main_menu()
-        self.show_gacha_menu()
-
-    def do_ten_pull(self):
+        self.gacha_canvas.tag_bind(card.bg, '<Button-1>', lambda e: reveal_single())
+        self.gacha_canvas.tag_bind(card.question, '<Button-1>', lambda e: reveal_single())
+    
+    def _do_ten_pull(self):
         if self.player.gems < TEN_PULL_COST:
-            messagebox.showerror("错误", f"宝石不足！需要 {TEN_PULL_COST} 宝石")
+            messagebox.showwarning("宝石不足", f"需要 {TEN_PULL_COST} 宝石进行十连抽！")
             return
-        
-        self.result_text.delete(1.0, tk.END)
-        self.result_text.insert(tk.END, "🎲 十连抽进行中...\n", 'normal')
-        self.root.update()
         
         results, info = self.gacha.ten_pull(self.player)
+        self.update_resources()
         self.player.save()
         
-        self.result_text.delete(1.0, tk.END)
-        self.result_text.insert(tk.END, "✨✨ 十连抽结果 ✨✨\n\n", 'header')
-        self.result_text.tag_config('header', font=("Arial", 14, "bold"))
+        self.gacha_canvas.delete('all')
+        
+        self.ten_pull_cards = []
+        self.revealed_count = 0
+        
+        start_x = 50
+        start_y = 50
+        spacing = 180
+        row_size = 5
         
         for i, char in enumerate(results):
-            self.display_character_result(char, is_ten_pull=True, idx=i)
-            self.root.update()
-            time.sleep(0.15)
+            row = i // row_size
+            col = i % row_size
+            x = start_x + col * spacing
+            y = start_y + row * 250
+            
+            card = GachaCard(self.gacha_canvas, x, y, size=140)
+            card.character = char
+            self.ten_pull_cards.append(card)
+            
+            def make_callback(card_obj, index):
+                def callback(event=None):
+                    if not card_obj.revealed:
+                        card_obj.reveal(card_obj.character)
+                        self.revealed_count += 1
+                        if self.revealed_count >= 10:
+                            self.gacha_canvas.create_text(550, 570, text=info,
+                                                          fill=COLORS['text'], font=FONTS['normal'], justify='center')
+                return callback
+            
+            self.gacha_canvas.tag_bind(card.bg, '<Button-1>', make_callback(card, i))
+            self.gacha_canvas.tag_bind(card.question, '<Button-1>', make_callback(card, i))
         
-        ssr_count = sum(1 for c in results if c.rarity == 'SSR')
-        sr_count = sum(1 for c in results if c.rarity == 'SR')
-        self.result_text.insert(tk.END, f"\n{'='*50}\n", 'sep')
-        self.result_text.insert(tk.END, f"SSR: {ssr_count}个 | SR: {sr_count}个\n", 'summary')
-        self.result_text.insert(tk.END, f"{info}\n", 'info')
-        self.result_text.tag_config('summary', font=("Arial", 11, "bold"))
+        self.gacha_canvas.create_text(550, 550, text="点击卡片揭晓角色（也可等待自动揭晓）",
+                                      fill=COLORS['text_dark'], font=FONTS['small'])
         
-        self.update_pity_display()
-
-    def show_team_menu(self):
-        self.clear_frame()
+        def auto_reveal():
+            for card in self.ten_pull_cards:
+                if not card.revealed:
+                    self.root.after(300, lambda c=card: c.reveal(c.character))
+            self.root.after(3500, lambda: self.gacha_canvas.create_text(550, 570, text=info,
+                                                                          fill=COLORS['text'], font=FONTS['normal'], justify='center'))
         
-        header = tk.Label(self.current_frame, text="👥 队伍管理 👥", font=("Arial", 20, "bold"))
-        header.pack(pady=15)
+        self.root.after(2000, auto_reveal)
+    
+    def _show_team_page(self):
+        main_frame = tk.Frame(self.main_container, bg=COLORS['bg_dark'])
+        main_frame.pack(fill='both', expand=True)
         
-        team_frame = tk.LabelFrame(self.current_frame, text=f"当前出战队伍 ({len(self.player.team)}/{MAX_TEAM_SIZE})", font=("Arial", 12, "bold"), padx=10, pady=10)
-        team_frame.pack(pady=10, fill=tk.X)
+        tk.Label(main_frame, text="👥 队伍管理", font=FONTS['title'],
+                fg=COLORS['gold'], bg=COLORS['bg_dark']).pack(pady=10)
         
-        self.team_listbox = tk.Listbox(team_frame, height=4, font=("Arial", 12), selectmode=tk.SINGLE)
-        self.team_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=5)
+        team_section = tk.Frame(main_frame, bg=COLORS['bg_medium'])
+        team_section.pack(fill='x', pady=10)
         
-        scrollbar = tk.Scrollbar(team_frame, orient=tk.VERTICAL, command=self.team_listbox.yview)
-        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-        self.team_listbox.config(yscrollcommand=scrollbar.set)
+        tk.Label(team_section, text=f"当前队伍 ({len(self.player.team)}/{MAX_TEAM_SIZE})  战力: {self.player.get_team_power()}",
+                font=FONTS['heading'], fg=COLORS['text'], bg=COLORS['bg_medium']).pack(pady=10)
         
-        self.refresh_team_list()
+        self.team_display_frame = tk.Frame(team_section, bg=COLORS['bg_medium'])
+        self.team_display_frame.pack(pady=10, padx=20)
         
-        btn_frame1 = tk.Frame(self.current_frame)
-        btn_frame1.pack(pady=10)
+        self._refresh_team_display()
         
-        tk.Button(btn_frame1, text="移除选中角色", command=self.remove_from_team, font=("Arial", 11), width=15).pack(side=tk.LEFT, padx=5)
+        char_section = tk.Frame(main_frame, bg=COLORS['bg_dark'])
+        char_section.pack(fill='both', expand=True, pady=10)
         
-        available_frame = tk.LabelFrame(self.current_frame, text="可添加角色", font=("Arial", 12, "bold"), padx=10, pady=10)
-        available_frame.pack(pady=10, fill=tk.BOTH, expand=True)
+        tk.Label(char_section, text="可用角色（点击添加到队伍）",
+                font=FONTS['heading'], fg=COLORS['text'], bg=COLORS['bg_dark']).pack(anchor='w', pady=5)
         
-        self.available_listbox = tk.Listbox(available_frame, height=8, font=("Arial", 11), selectmode=tk.SINGLE)
-        self.available_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=5)
+        char_container = tk.Frame(char_section, bg=COLORS['bg_medium'])
+        char_container.pack(fill='both', expand=True)
         
-        scrollbar2 = tk.Scrollbar(available_frame, orient=tk.VERTICAL, command=self.available_listbox.yview)
-        scrollbar2.pack(side=tk.RIGHT, fill=tk.Y)
-        self.available_listbox.config(yscrollcommand=scrollbar2.set)
+        canvas = tk.Canvas(char_container, bg=COLORS['bg_medium'], highlightthickness=0)
+        scrollbar = ttk.Scrollbar(char_container, orient='vertical', command=canvas.yview)
+        self.char_scroll_frame = tk.Frame(canvas, bg=COLORS['bg_medium'])
         
-        self.refresh_available_list()
+        self.char_scroll_frame.bind(
+            "<Configure>",
+            lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
+        )
         
-        btn_frame2 = tk.Frame(self.current_frame)
-        btn_frame2.pack(pady=10)
+        canvas.create_window((0, 0), window=self.char_scroll_frame, anchor='nw', width=1040)
+        canvas.configure(yscrollcommand=scrollbar.set)
         
-        tk.Button(btn_frame2, text="添加选中角色", command=self.add_to_team, font=("Arial", 11), width=15).pack(side=tk.LEFT, padx=5)
-        tk.Button(btn_frame2, text="查看角色详情", command=self.show_character_detail, font=("Arial", 11), width=15).pack(side=tk.LEFT, padx=5)
+        canvas.pack(side='left', fill='both', expand=True)
+        scrollbar.pack(side='right', fill='y')
         
-        tk.Button(self.current_frame, text="← 返回主菜单", command=self.show_main_menu, font=("Arial", 12)).pack(pady=10)
-
-    def refresh_team_list(self):
-        self.team_listbox.delete(0, tk.END)
+        self._refresh_chars_display()
+        
+        tk.Button(
+            main_frame,
+            text="← 返回主菜单",
+            font=FONTS['normal'],
+            bg=COLORS['bg_medium'],
+            fg=COLORS['text'],
+            width=15,
+            relief='flat',
+            cursor='hand2',
+            command=lambda: self.show_page('main_menu')
+        ).pack(pady=10)
+    
+    def _refresh_team_display(self):
+        for widget in self.team_display_frame.winfo_children():
+            widget.destroy()
+        
         if not self.player.team:
-            self.team_listbox.insert(tk.END, "  (队伍为空)")
-        else:
-            for i, char in enumerate(self.player.team):
-                self.team_listbox.insert(tk.END, f"  [{char.rarity}] {char.name} - ATK:{char.atk} DEF:{char.defense} SPD:{char.speed}")
-
-    def refresh_available_list(self):
-        self.available_listbox.delete(0, tk.END)
-        available = self.player.get_available_for_team()
-        
-        rarity_order = ['SSR', 'SR', 'R', 'N']
-        sorted_available = sorted(available, key=lambda c: rarity_order.index(c.rarity))
-        
-        if not sorted_available:
-            self.available_listbox.insert(tk.END, "  (无可添加角色)")
-        else:
-            for char in sorted_available:
-                self.available_listbox.insert(tk.END, f"  [{char.rarity}] {char.name} - ATK:{char.atk} DEF:{char.defense} SPD:{char.speed}")
-
-    def add_to_team(self):
-        if len(self.player.team) >= MAX_TEAM_SIZE:
-            messagebox.showwarning("提示", f"队伍已满！最多 {MAX_TEAM_SIZE} 名角色")
+            tk.Label(self.team_display_frame, text="队伍为空，请从下方选择角色添加",
+                    font=FONTS['normal'], fg=COLORS['text_dark'], bg=COLORS['bg_medium']).pack()
             return
+        
+        for i, char in enumerate(self.player.team):
+            card_frame = tk.Frame(self.team_display_frame, bg=COLORS['bg_dark'], 
+                                  highlightbackground=RARITY_COLORS.get(char.rarity, COLORS['text']),
+                                  highlightthickness=2)
+            card_frame.pack(side='left', padx=15, pady=5)
+            
+            tk.Label(card_frame, text=f"[{RARITY_NAMES.get(char.rarity, char.rarity)}]",
+                    font=FONTS['small'], fg=RARITY_COLORS.get(char.rarity, COLORS['text']),
+                    bg=COLORS['bg_dark']).pack(pady=2)
+            tk.Label(card_frame, text=char.name,
+                    font=FONTS['heading'], fg='white', bg=COLORS['bg_dark']).pack(pady=2)
+            tk.Label(card_frame, text=f"HP:{char.max_hp} ATK:{char.atk} DEF:{char.defense} SPD:{char.speed}",
+                    font=FONTS['small'], fg=COLORS['text'], bg=COLORS['bg_dark']).pack(pady=2)
+            tk.Label(card_frame, text=f"技能: {char.skill_name}",
+                    font=FONTS['small'], fg=COLORS['text_dark'], bg=COLORS['bg_dark']).pack(pady=2)
+            
+            tk.Button(
+                card_frame,
+                text="移除",
+                font=FONTS['small'],
+                bg=COLORS['error'],
+                fg='white',
+                relief='flat',
+                cursor='hand2',
+                command=lambda idx=i: self._remove_from_team(idx)
+            ).pack(pady=5)
+    
+    def _refresh_chars_display(self):
+        for widget in self.char_scroll_frame.winfo_children():
+            widget.destroy()
         
         available = self.player.get_available_for_team()
         if not available:
-            messagebox.showwarning("提示", "没有可添加的角色")
-            return
-        
-        selection = self.available_listbox.curselection()
-        if not selection:
-            messagebox.showwarning("提示", "请先选择一个角色")
-            return
-        
-        idx = selection[0]
-        rarity_order = ['SSR', 'SR', 'R', 'N']
-        sorted_available = sorted(available, key=lambda c: rarity_order.index(c.rarity))
-        
-        if 0 <= idx < len(sorted_available):
-            success, msg = self.player.add_to_team(sorted_available[idx])
-            if success:
-                self.player.save()
-                self.refresh_team_list()
-                self.refresh_available_list()
-                messagebox.showinfo("成功", msg)
+            if self.player.characters:
+                tk.Label(self.char_scroll_frame, text="所有角色都已在队伍中",
+                        font=FONTS['normal'], fg=COLORS['text_dark'], bg=COLORS['bg_medium']).pack(pady=20)
             else:
-                messagebox.showerror("错误", msg)
-
-    def remove_from_team(self):
-        if not self.player.team:
-            messagebox.showwarning("提示", "队伍为空")
+                tk.Label(self.char_scroll_frame, text="还没有角色，快去抽卡吧！",
+                        font=FONTS['normal'], fg=COLORS['text_dark'], bg=COLORS['bg_medium']).pack(pady=20)
             return
         
-        selection = self.team_listbox.curselection()
-        if not selection:
-            messagebox.showwarning("提示", "请先选择一个角色")
-            return
+        rarity_order = ['SSR', 'SR', 'R', 'N']
+        sorted_chars = sorted(available, key=lambda c: rarity_order.index(c.rarity))
         
-        idx = selection[0]
+        cols = 4
+        for i, char in enumerate(sorted_chars):
+            row = i // cols
+            col = i % cols
+            
+            card_frame = tk.Frame(self.char_scroll_frame, bg=COLORS['bg_dark'],
+                                  highlightbackground=RARITY_COLORS.get(char.rarity, COLORS['text']),
+                                  highlightthickness=2)
+            card_frame.grid(row=row, column=col, padx=15, pady=10, sticky='nsew')
+            
+            tk.Label(card_frame, text=f"[{RARITY_NAMES.get(char.rarity, char.rarity)}]",
+                    font=FONTS['small'], fg=RARITY_COLORS.get(char.rarity, COLORS['text']),
+                    bg=COLORS['bg_dark']).pack(pady=2)
+            tk.Label(card_frame, text=char.name,
+                    font=FONTS['heading'], fg='white', bg=COLORS['bg_dark']).pack(pady=2)
+            tk.Label(card_frame, text=f"HP:{char.max_hp} ATK:{char.atk} DEF:{char.defense} SPD:{char.speed}",
+                    font=FONTS['small'], fg=COLORS['text'], bg=COLORS['bg_dark']).pack(pady=2)
+            
+            if len(self.player.team) < MAX_TEAM_SIZE:
+                tk.Button(
+                    card_frame,
+                    text="添加到队伍",
+                    font=FONTS['small'],
+                    bg=COLORS['success'],
+                    fg='white',
+                    relief='flat',
+                    cursor='hand2',
+                    command=lambda c=char: self._add_to_team(c)
+                ).pack(pady=5)
+            else:
+                tk.Label(card_frame, text="队伍已满",
+                        font=FONTS['small'], fg=COLORS['text_dark'], bg=COLORS['bg_dark']).pack(pady=5)
+        
+        for i in range(cols):
+            self.char_scroll_frame.grid_columnconfigure(i, weight=1)
+    
+    def _add_to_team(self, char):
+        success, msg = self.player.add_to_team(char)
+        if success:
+            self.player.save()
+            self._refresh_team_display()
+            self._refresh_chars_display()
+    
+    def _remove_from_team(self, idx):
         success, msg = self.player.remove_from_team(idx)
         if success:
             self.player.save()
-            self.refresh_team_list()
-            self.refresh_available_list()
-            messagebox.showinfo("成功", msg)
-        else:
-            messagebox.showerror("错误", msg)
-
-    def show_character_detail(self):
-        selection = self.available_listbox.curselection()
-        if not selection:
-            messagebox.showwarning("提示", "请先选择一个角色")
-            return
+            self._refresh_team_display()
+            self._refresh_chars_display()
+    
+    def _show_battle_select_page(self):
+        main_frame = tk.Frame(self.main_container, bg=COLORS['bg_dark'])
+        main_frame.pack(fill='both', expand=True)
         
-        available = self.player.get_available_for_team()
-        rarity_order = ['SSR', 'SR', 'R', 'N']
-        sorted_available = sorted(available, key=lambda c: rarity_order.index(c.rarity))
+        tk.Label(main_frame, text="⚔️ 选择战斗", font=FONTS['title'],
+                fg=COLORS['gold'], bg=COLORS['bg_dark']).pack(pady=10)
         
-        idx = selection[0]
-        if 0 <= idx < len(sorted_available):
-            char = sorted_available[idx]
-            detail_window = tk.Toplevel(self.root)
-            detail_window.title(f"角色详情 - {char.name}")
-            detail_window.geometry("400x350")
-            detail_window.resizable(False, False)
-            
-            header = tk.Label(detail_window, text=f"[{char.rarity}] {char.name}", font=("Arial", 16, "bold"), fg=RARITY_COLORS.get(char.rarity, 'black'))
-            header.pack(pady=10)
-            
-            info_frame = tk.LabelFrame(detail_window, text="基础属性", font=("Arial", 11, "bold"), padx=20, pady=10)
-            info_frame.pack(pady=10, fill=tk.X, padx=20)
-            
-            tk.Label(info_frame, text=f"生命值: {char.max_hp}", font=("Arial", 11)).grid(row=0, column=0, sticky=tk.W, pady=3)
-            tk.Label(info_frame, text=f"攻击力: {char.atk}", font=("Arial", 11)).grid(row=0, column=1, sticky=tk.W, padx=20, pady=3)
-            tk.Label(info_frame, text=f"防御力: {char.defense}", font=("Arial", 11)).grid(row=1, column=0, sticky=tk.W, pady=3)
-            tk.Label(info_frame, text=f"速度: {char.speed}", font=("Arial", 11)).grid(row=1, column=1, sticky=tk.W, padx=20, pady=3)
-            tk.Label(info_frame, text=f"暴击率: {int(char.crit_rate*100)}%", font=("Arial", 11)).grid(row=2, column=0, sticky=tk.W, pady=3)
-            tk.Label(info_frame, text=f"暴击伤害: {int(char.crit_damage*100)}%", font=("Arial", 11)).grid(row=2, column=1, sticky=tk.W, padx=20, pady=3)
-            
-            skill_frame = tk.LabelFrame(detail_window, text=f"技能: {char.skill_name}", font=("Arial", 11, "bold"), padx=20, pady=10)
-            skill_frame.pack(pady=10, fill=tk.X, padx=20)
-            
-            tk.Label(skill_frame, text=char.skill_effect, font=("Arial", 10), wraplength=340).pack()
-            
-            tk.Button(detail_window, text="关闭", command=detail_window.destroy, font=("Arial", 11), width=10).pack(pady=10)
-
-    def show_collection(self):
-        self.clear_frame()
-        
-        header = tk.Label(self.current_frame, text="📚 角色收藏 📚", font=("Arial", 20, "bold"))
-        header.pack(pady=15)
-        
-        total = len(self.player.characters)
-        ssr = len(self.player.get_characters_by_rarity('SSR'))
-        sr = len(self.player.get_characters_by_rarity('SR'))
-        r = len(self.player.get_characters_by_rarity('R'))
-        n = len(self.player.get_characters_by_rarity('N'))
-        
-        stats_frame = tk.Frame(self.current_frame)
-        stats_frame.pack(pady=5)
-        tk.Label(stats_frame, text=f"总计: {total} 个角色 | SSR:{ssr} SR:{sr} R:{r} N:{n}", font=("Arial", 12, "bold")).pack()
-        
-        if not self.player.characters:
-            tk.Label(self.current_frame, text="还没有角色，快去抽卡吧！", fg='gray', font=("Arial", 14)).pack(pady=50)
-        else:
-            container = tk.Frame(self.current_frame)
-            container.pack(fill=tk.BOTH, expand=True, pady=10)
-            
-            canvas = tk.Canvas(container)
-            scrollbar = tk.Scrollbar(container, orient="vertical", command=canvas.yview)
-            scrollable_frame = tk.Frame(canvas)
-            
-            scrollable_frame.bind(
-                "<Configure>",
-                lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
-            )
-            
-            canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
-            canvas.configure(yscrollcommand=scrollbar.set)
-            
-            rarity_order = ['SSR', 'SR', 'R', 'N']
-            sorted_chars = sorted(self.player.characters, key=lambda c: rarity_order.index(c.rarity))
-            
-            row, col = 0, 0
-            max_cols = 4
-            
-            for char in sorted_chars:
-                char_frame = tk.LabelFrame(
-                    scrollable_frame, 
-                    text=f"[{char.rarity}]", 
-                    font=("Arial", 10, "bold"),
-                    fg=RARITY_COLORS.get(char.rarity, 'black'),
-                    bg=RARITY_BG_COLORS.get(char.rarity, 'white'),
-                    padx=10, pady=5
-                )
-                char_frame.grid(row=row, column=col, padx=10, pady=10, sticky=tk.NSEW)
-                
-                tk.Label(char_frame, text=char.name, font=("Arial", 12, "bold"), fg='white', bg=RARITY_BG_COLORS.get(char.rarity, 'white')).pack()
-                tk.Label(char_frame, text=f"HP:{char.max_hp} ATK:{char.atk}", font=("Arial", 10), fg='white', bg=RARITY_BG_COLORS.get(char.rarity, 'white')).pack()
-                tk.Label(char_frame, text=f"DEF:{char.defense} SPD:{char.speed}", font=("Arial", 10), fg='white', bg=RARITY_BG_COLORS.get(char.rarity, 'white')).pack()
-                tk.Label(char_frame, text=f"技能: {char.skill_name}", font=("Arial", 9), fg='#DDDDDD', bg=RARITY_BG_COLORS.get(char.rarity, 'white')).pack()
-                
-                col += 1
-                if col >= max_cols:
-                    col = 0
-                    row += 1
-            
-            canvas.pack(side="left", fill="both", expand=True)
-            scrollbar.pack(side="right", fill="y")
-        
-        tk.Button(self.current_frame, text="← 返回主菜单", command=self.show_main_menu, font=("Arial", 12)).pack(pady=10)
-
-    def show_battle_menu(self):
         if not self.player.team:
-            messagebox.showwarning("提示", "请先组建队伍！")
+            tk.Label(main_frame, text="请先组建队伍！", font=FONTS['heading'],
+                    fg=COLORS['warning'], bg=COLORS['bg_dark']).pack(pady=50)
+            
+            tk.Button(
+                main_frame,
+                text="前往队伍管理",
+                font=FONTS['button_large'],
+                bg=COLORS['player_blue'],
+                fg='white',
+                width=20,
+                relief='flat',
+                cursor='hand2',
+                command=lambda: self.show_page('team')
+            ).pack(pady=20)
+            
+            tk.Button(
+                main_frame,
+                text="← 返回主菜单",
+                font=FONTS['normal'],
+                bg=COLORS['bg_medium'],
+                fg=COLORS['text'],
+                width=15,
+                relief='flat',
+                cursor='hand2',
+                command=lambda: self.show_page('main_menu')
+            ).pack(pady=30)
             return
         
-        self.clear_frame()
+        team_info = tk.Frame(main_frame, bg=COLORS['bg_medium'])
+        team_info.pack(fill='x', pady=10)
         
-        header = tk.Label(self.current_frame, text="⚔️ 选择战斗难度 ⚔️", font=("Arial", 20, "bold"))
-        header.pack(pady=20)
+        tk.Label(team_info, text=f"当前队伍战力: {self.player.get_team_power()}",
+                font=FONTS['heading'], fg=COLORS['text'], bg=COLORS['bg_medium']).pack(pady=10)
         
-        team_power = self.player.get_team_power()
-        tk.Label(self.current_frame, text=f"当前队伍战力: {team_power}", font=("Arial", 14, "bold")).pack(pady=10)
-        
-        team_frame = tk.LabelFrame(self.current_frame, text="出战队伍", font=("Arial", 12, "bold"), padx=10, pady=10)
-        team_frame.pack(pady=10)
-        
+        team_chars_frame = tk.Frame(team_info, bg=COLORS['bg_medium'])
+        team_chars_frame.pack(pady=5)
         for char in self.player.team:
-            tk.Label(team_frame, text=f"[{char.rarity}] {char.name} - ATK:{char.atk} DEF:{char.defense} SPD:{char.speed}", 
-                     font=("Arial", 11), fg=RARITY_COLORS.get(char.rarity, 'black')).pack()
+            tk.Label(team_chars_frame, text=f"{char.name} ",
+                    font=FONTS['normal'], fg=RARITY_COLORS.get(char.rarity, COLORS['text']),
+                    bg=COLORS['bg_medium']).pack(side='left', padx=5)
         
-        btn_frame = tk.Frame(self.current_frame)
-        btn_frame.pack(pady=30)
+        diff_frame = tk.Frame(main_frame, bg=COLORS['bg_dark'])
+        diff_frame.pack(pady=30)
         
-        difficulties = [
-            ('简单', 'easy', 1, '推荐战力 100+'),
-            ('普通', 'normal', 1, '推荐战力 150+'),
-            ('困难', 'hard', 1, '推荐战力 200+'),
-            ('BOSS', 'boss', 2, '推荐战力 300+')
-        ]
+        tk.Label(diff_frame, text="选择难度:", font=FONTS['heading'],
+                fg=COLORS['text'], bg=COLORS['bg_dark']).pack(pady=10)
         
-        for name, key, level, recommend in difficulties:
-            btn = tk.Button(btn_frame, text=f"{name}\n{recommend}", 
-                          command=lambda k=key, l=level: self.start_battle(k, l),
-                          font=("Arial", 12, "bold"), width=18, height=3)
-            btn.pack(side=tk.LEFT, padx=10)
+        buttons_container = tk.Frame(diff_frame, bg=COLORS['bg_dark'])
+        buttons_container.pack()
         
-        tk.Button(self.current_frame, text="← 返回主菜单", command=self.show_main_menu, font=("Arial", 12)).pack(pady=10)
-
-    def start_battle(self, difficulty, level):
-        self.clear_frame()
-        self.battle_running = True
-        
-        header = tk.Label(self.current_frame, text=f"⚔️ 战斗中 - {DIFFICULTY_NAMES[difficulty]} ⚔️", font=("Arial", 18, "bold"))
-        header.pack(pady=10)
-        
-        status_frame = tk.Frame(self.current_frame)
-        status_frame.pack(fill=tk.X, pady=10)
-        
-        left_frame = tk.LabelFrame(status_frame, text="我方队伍", font=("Arial", 12, "bold"), fg='blue', padx=10, pady=10)
-        left_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=5)
-        
-        right_frame = tk.LabelFrame(status_frame, text="敌方队伍", font=("Arial", 12, "bold"), fg='red', padx=10, pady=10)
-        right_frame.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True, padx=5)
-        
-        self.player_status_labels = {}
-        self.enemy_status_labels = {}
-        
-        for i, char in enumerate(self.player.team):
-            char_copy = copy.deepcopy(char)
-            char_copy.current_hp = char_copy.max_hp
-            frame = tk.Frame(left_frame)
-            frame.pack(fill=tk.X, pady=3)
+        for difficulty, info in DIFFICULTY_DISPLAY.items():
+            btn_frame = tk.Frame(buttons_container, bg=COLORS['bg_medium'],
+                                  highlightbackground=info['color'], highlightthickness=3)
+            btn_frame.pack(side='left', padx=20, pady=10)
             
-            name_lbl = tk.Label(frame, text=f"[{char.rarity}] {char.name}", font=("Arial", 11, "bold"), fg=RARITY_COLORS.get(char.rarity, 'black'))
-            name_lbl.pack(anchor=tk.W)
+            tk.Label(btn_frame, text=info['name'],
+                    font=FONTS['title'], fg=info['color'], bg=COLORS['bg_medium']).pack(pady=10)
+            tk.Label(btn_frame, text=f"推荐战力: {info['rec_power']}+",
+                    font=FONTS['normal'], fg=COLORS['text_dark'], bg=COLORS['bg_medium']).pack(pady=5)
             
-            hp_frame = tk.Frame(frame)
-            hp_frame.pack(fill=tk.X)
+            tk.Button(
+                btn_frame,
+                text="开始战斗",
+                font=FONTS['button_large'],
+                bg=info['color'],
+                fg='white',
+                width=12,
+                relief='flat',
+                cursor='hand2',
+                command=lambda d=difficulty: self._start_battle(d)
+            ).pack(pady=15)
+        
+        tk.Button(
+            main_frame,
+            text="← 返回主菜单",
+            font=FONTS['normal'],
+            bg=COLORS['bg_medium'],
+            fg=COLORS['text'],
+            width=15,
+            relief='flat',
+            cursor='hand2',
+            command=lambda: self.show_page('main_menu')
+        ).pack(pady=30)
+    
+    def _start_battle(self, difficulty):
+        level = 2 if difficulty == 'boss' else 1
+        self._show_battle_page(difficulty, level)
+    
+    def _show_battle_page(self, difficulty, level):
+        for widget in self.main_container.winfo_children():
+            widget.destroy()
+        
+        battle_frame = tk.Frame(self.main_container, bg=COLORS['bg_dark'])
+        battle_frame.pack(fill='both', expand=True)
+        
+        self.battle_canvas = tk.Canvas(battle_frame, bg=COLORS['bg_dark'], highlightthickness=0)
+        self.battle_canvas.pack(fill='both', expand=True)
+        
+        self.battle_log = tk.Text(battle_frame, bg=COLORS['bg_medium'], fg=COLORS['text'],
+                                   font=FONTS['small'], height=8, relief='flat')
+        self.battle_log.pack(fill='x', pady=5)
+        
+        scrollbar = ttk.Scrollbar(battle_frame, orient='vertical', command=self.battle_log.yview)
+        scrollbar.pack(side='right', fill='y')
+        self.battle_log.configure(yscrollcommand=scrollbar.set)
+        
+        self.battle_system = BattleSystem()
+        
+        battle_thread = threading.Thread(
+            target=self._run_battle_thread,
+            args=(difficulty, level),
+            daemon=True
+        )
+        battle_thread.start()
+    
+    def _run_battle_thread(self, difficulty, level):
+        try:
+            self.battle_system.turn = 0
+            self.battle_system.battle_log = []
+            self.battle_system.is_skill_turn = {}
             
-            hp_lbl = tk.Label(hp_frame, text=f"HP: {char.current_hp}/{char.max_hp}", font=("Arial", 10))
-            hp_lbl.pack(side=tk.LEFT)
+            self.battle_system.player_team = [copy.deepcopy(char) for char in self.player.team]
+            for char in self.battle_system.player_team:
+                char.current_hp = char.max_hp
+                char.buffs = []
+                char.debuffs = []
+                self.battle_system.is_skill_turn[char.id] = True
             
-            self.player_status_labels[i] = {
-                'char': char_copy,
-                'hp_label': hp_lbl
-            }
-        
-        enemy_template = ENEMY_TEMPLATE[difficulty]
-        enemies = []
-        for template in enemy_template:
-            if len(enemies) < len(self.player.team) + 1:
-                from character import Enemy
-                enemies.append(Enemy(template, level))
-        
-        for i, enemy in enumerate(enemies):
-            frame = tk.Frame(right_frame)
-            frame.pack(fill=tk.X, pady=3)
+            from config import ENEMY_TEMPLATE
+            enemy_template = ENEMY_TEMPLATE[difficulty]
+            self.battle_system.enemy_team = []
+            for template in enemy_template:
+                if len(self.battle_system.enemy_team) < len(self.battle_system.player_team) + 1:
+                    self.battle_system.enemy_team.append(
+                        type('Enemy', (), {
+                            'name': template['name'],
+                            'max_hp': int(template['hp'] * (1 + (level - 1) * 0.2)),
+                            'current_hp': int(template['hp'] * (1 + (level - 1) * 0.2)),
+                            'atk': int(template['atk'] * (1 + (level - 1) * 0.15)),
+                            'defense': int(template['defense'] * (1 + (level - 1) * 0.1)),
+                            'speed': template['speed'],
+                            'crit_rate': template['crit_rate'],
+                            'crit_damage': template['crit_damage'],
+                            'level': level,
+                            'rarity': 'N',
+                            'buffs': [],
+                            'debuffs': [],
+                            'is_alive': lambda self: self.current_hp > 0,
+                            'take_damage': lambda self, d: setattr(self, 'current_hp', max(0, self.current_hp - d)),
+                            'process_turn_start': lambda self: None
+                        })()
+                    )
+            for e in self.battle_system.enemy_team:
+                e.current_hp = e.max_hp
             
-            name_lbl = tk.Label(frame, text=f"[Lv.{level}] {enemy.name}", font=("Arial", 11, "bold"), fg='red')
-            name_lbl.pack(anchor=tk.W)
+            self.message_queue.put(('log', f"\n{'='*60}"))
+            self.message_queue.put(('log', "               ⚔️  战斗开始  ⚔️"))
+            self.message_queue.put(('log', f"            难度: {DIFFICULTY_DISPLAY[difficulty]['name']}  Lv.{level}"))
+            self.message_queue.put(('log', '='*60))
+            self.message_queue.put(('update_display', None))
             
-            hp_frame = tk.Frame(frame)
-            hp_frame.pack(fill=tk.X)
+            time.sleep(1)
             
-            hp_lbl = tk.Label(hp_frame, text=f"HP: {enemy.current_hp}/{enemy.max_hp}", font=("Arial", 10))
-            hp_lbl.pack(side=tk.LEFT)
+            result = self._battle_loop_with_delay()
             
-            self.enemy_status_labels[i] = {
-                'enemy': enemy,
-                'hp_label': hp_lbl
-            }
-        
-        log_frame = tk.LabelFrame(self.current_frame, text="战斗日志", font=("Arial", 12, "bold"), padx=10, pady=10)
-        log_frame.pack(fill=tk.BOTH, expand=True, pady=10)
-        
-        self.battle_log_text = tk.Text(log_frame, height=15, font=("Arial", 10))
-        self.battle_log_text.pack(fill=tk.BOTH, expand=True)
-        
-        self.battle_control_frame = tk.Frame(self.current_frame)
-        self.battle_control_frame.pack(pady=10)
-        
-        self.battle_result_label = tk.Label(self.current_frame, text="", font=("Arial", 16, "bold"))
-        self.battle_result_label.pack(pady=5)
-        
-        self.battle_thread = threading.Thread(target=self.run_battle_thread, args=(difficulty, level))
-        self.battle_thread.daemon = True
-        self.battle_thread.start()
-
-    def run_battle_thread(self, difficulty, level):
-        battle = BattleSystem()
-        
-        player_team_copy = [copy.deepcopy(c) for c in self.player.team]
-        for c in player_team_copy:
-            c.current_hp = c.max_hp
-        
-        battle.player_team = player_team_copy
-        battle.battle_log = []
-        battle.is_skill_turn = {}
-        battle.turn = 0
-        for char in player_team_copy:
-            battle.is_skill_turn[char.id] = True
-        
-        enemy_template = ENEMY_TEMPLATE[difficulty]
-        battle.enemy_team = []
-        from character import Enemy
-        for template in enemy_template:
-            if len(battle.enemy_team) < len(self.player.team) + 1:
-                battle.enemy_team.append(Enemy(template, level))
-        
-        self.add_battle_log(f"\n{'='*60}")
-        self.add_battle_log(f"               ⚔️  战斗开始  ⚔️")
-        self.add_battle_log(f"            难度: {DIFFICULTY_NAMES[difficulty]}  Lv.{level}")
-        self.add_battle_log(f"{'='*60}\n")
-        time.sleep(1)
-        
-        result = None
-        while result is None and self.battle_running:
-            battle.turn += 1
+            if result == 'player_win':
+                gems_reward = 200
+                gold_reward = 500
+                self.message_queue.put(('log', f"\n{'='*60}"))
+                self.message_queue.put(('log', "               🎉  胜利！🎉"))
+                self.message_queue.put(('log', f"               获得 {gems_reward} 宝石"))
+                self.message_queue.put(('log', f"               获得 {gold_reward} 金币"))
+                self.message_queue.put(('log', '='*60))
+                self.player.wins += 1
+            else:
+                gems_reward = 50
+                gold_reward = 100
+                self.message_queue.put(('log', f"\n{'='*60}"))
+                self.message_queue.put(('log', "               💀  战败... 💀"))
+                self.message_queue.put(('log', f"               获得 {gems_reward} 宝石"))
+                self.message_queue.put(('log', f"               获得 {gold_reward} 金币"))
+                self.message_queue.put(('log', '='*60))
             
-            self.add_battle_log(f"\n{'='*60}")
-            self.add_battle_log(f"                   第 {battle.turn} 回合")
-            self.add_battle_log(f"{'='*60}")
+            self.player.gems += gems_reward
+            self.player.gold += gold_reward
+            self.player.battles_fought += 1
+            self.player.save()
             
-            self.add_battle_log("\n【我方队伍】")
-            for char in battle.player_team:
+            self.message_queue.put(('update_display', None))
+            self.message_queue.put(('battle_end', result))
+            
+        except Exception as e:
+            self.message_queue.put(('log', f"错误: {e}"))
+            import traceback
+            traceback.print_exc()
+    
+    def _battle_loop_with_delay(self):
+        while True:
+            self.battle_system.turn += 1
+            
+            self.message_queue.put(('log', f"\n{'='*60}"))
+            self.message_queue.put(('log', f"                   第 {self.battle_system.turn} 回合"))
+            self.message_queue.put(('log', '='*60))
+            
+            self.message_queue.put(('log', f"\n【我方队伍】"))
+            for char in self.battle_system.player_team:
                 status = "存活" if char.is_alive() else "阵亡"
-                self.add_battle_log(f"  {char.name} | HP: {char.current_hp}/{char.max_hp} | {status}")
+                self.message_queue.put(('log', f"  {char.name} | HP: {char.current_hp}/{char.max_hp} | {status}"))
             
-            self.add_battle_log("\n【敌方队伍】")
-            for enemy in battle.enemy_team:
+            self.message_queue.put(('log', f"\n【敌方队伍】"))
+            for enemy in self.battle_system.enemy_team:
                 status = "存活" if enemy.is_alive() else "阵亡"
-                self.add_battle_log(f"  {enemy.name} | HP: {enemy.current_hp}/{enemy.max_hp} | {status}")
+                self.message_queue.put(('log', f"  {enemy.name} | HP: {enemy.current_hp}/{enemy.max_hp} | {status}"))
             
-            self.add_battle_log(f"\n{'-'*60}")
-            time.sleep(0.8)
+            self.message_queue.put(('log', f"\n{'-'*60}"))
+            self.message_queue.put(('update_display', None))
+            time.sleep(1)
             
-            action_order = battle.get_action_order()
+            all_units = [(char, 'player') for char in self.battle_system.player_team if char.is_alive()]
+            all_units += [(enemy, 'enemy') for enemy in self.battle_system.enemy_team if enemy.is_alive()]
+            all_units.sort(key=lambda x: x[0].speed, reverse=True)
             
-            for unit, unit_type in action_order:
-                if not self.battle_running:
-                    break
-                
+            for unit, unit_type in all_units:
                 if unit_type == 'player':
-                    self.player_action_gui(battle, unit)
+                    self._player_turn(unit)
                 else:
-                    self.enemy_action_gui(battle, unit)
+                    self._enemy_turn(unit)
                 
-                time.sleep(0.6)
+                time.sleep(0.8)
+                self.message_queue.put(('update_display', None))
                 
-                result = battle.check_battle_end()
-                if result:
-                    break
-            
-            self.update_status_display(battle)
-        
-        if result:
-            self.end_battle_gui(result, battle)
-
-    def add_battle_log(self, message):
-        self.root.after(0, lambda: self._insert_log(message))
-
-    def _insert_log(self, message):
-        self.battle_log_text.insert(tk.END, message + "\n")
-        self.battle_log_text.see(tk.END)
-
-    def update_status_display(self, battle):
-        self.root.after(0, lambda: self._do_update_status(battle))
-
-    def _do_update_status(self, battle):
-        for i, char in enumerate(battle.player_team):
-            if i in self.player_status_labels:
-                self.player_status_labels[i]['hp_label'].config(
-                    text=f"HP: {char.current_hp}/{char.max_hp}"
-                )
-        
-        for i, enemy in enumerate(battle.enemy_team):
-            if i in self.enemy_status_labels:
-                self.enemy_status_labels[i]['hp_label'].config(
-                    text=f"HP: {enemy.current_hp}/{enemy.max_hp}"
-                )
-
-    def player_action_gui(self, battle, character):
-        character.process_turn_start()
+                player_alive = any(c.is_alive() for c in self.battle_system.player_team)
+                enemy_alive = any(e.is_alive() for e in self.battle_system.enemy_team)
+                
+                if not player_alive:
+                    return 'enemy_win'
+                if not enemy_alive:
+                    return 'player_win'
+    
+    def _player_turn(self, character):
+        if hasattr(character, 'process_turn_start'):
+            character.process_turn_start()
         
         if not character.is_alive():
             return
         
-        is_stunned = any(d['type'] == 'stun' for d in character.debuffs)
+        is_stunned = any(d.get('type') == 'stun' for d in getattr(character, 'debuffs', []))
         if is_stunned:
-            self.add_battle_log(f"  {character.name} 处于眩晕状态，无法行动")
+            self.message_queue.put(('log', f"  {character.name} 处于眩晕状态，无法行动"))
             return
         
-        alive_enemies = [e for e in battle.enemy_team if e.is_alive()]
+        alive_enemies = [e for e in self.battle_system.enemy_team if e.is_alive()]
         if not alive_enemies:
             return
         
         target = alive_enemies[0]
         
-        if battle.is_skill_turn.get(character.id, True):
-            self.execute_skill_gui(battle, character, target, 'player')
-            battle.is_skill_turn[character.id] = False
+        import random
+        if self.battle_system.is_skill_turn.get(character.id, True):
+            skill_mult = character.skill_damage
+            skill_name = character.skill_name
+            
+            base_damage = character.atk * skill_mult
+            is_crit = random.random() < character.crit_rate
+            if is_crit:
+                base_damage *= character.crit_damage
+            
+            defense = target.defense
+            reduction = defense / (defense + 100)
+            damage = max(1, int(base_damage * (1 - reduction)))
+            
+            target.take_damage(damage)
+            
+            crit_text = " [暴击!]" if is_crit else ""
+            self.message_queue.put(('log', f"  {character.name} 使用 【{skill_name}】 对 {target.name} 造成 {damage} 点伤害{crit_text}"))
+            
+            if '眩晕' in character.skill_effect:
+                if random.random() < 0.5:
+                    if not hasattr(target, 'debuffs'):
+                        target.debuffs = []
+                    target.debuffs.append({'type': 'stun', 'duration': 1})
+                    self.message_queue.put(('log', f"  ✦ {target.name} 被眩晕了！"))
+            
+            if '降低目标速度' in character.skill_effect:
+                if not hasattr(target, 'debuffs'):
+                    target.debuffs = []
+                if '50%' in character.skill_effect:
+                    target.debuffs.append({'type': 'speed', 'value': 0.5, 'duration': 2})
+                    self.message_queue.put(('log', f"  ✦ {target.name} 速度降低50%，持续2回合！"))
+                else:
+                    target.debuffs.append({'type': 'speed', 'value': 0.3, 'duration': 1})
+                    self.message_queue.put(('log', f"  ✦ {target.name} 速度降低30%，持续1回合！"))
+            
+            if '防御提升' in character.skill_effect:
+                if not hasattr(character, 'buffs'):
+                    character.buffs = []
+                character.buffs.append({'type': 'defense', 'value': 0.5, 'duration': 1})
+                self.message_queue.put(('log', f"  ✦ {character.name} 防御提升50%，持续1回合！"))
+            
+            self.battle_system.is_skill_turn[character.id] = False
         else:
-            self.execute_attack_gui(battle, character, target, 'player')
-            battle.is_skill_turn[character.id] = True
-
-    def enemy_action_gui(self, battle, enemy):
+            base_damage = character.atk
+            is_crit = random.random() < character.crit_rate
+            if is_crit:
+                base_damage *= character.crit_damage
+            
+            defense = target.defense
+            reduction = defense / (defense + 100)
+            damage = max(1, int(base_damage * (1 - reduction)))
+            
+            target.take_damage(damage)
+            
+            crit_text = " [暴击!]" if is_crit else ""
+            self.message_queue.put(('log', f"  {character.name} 攻击 {target.name}，造成 {damage} 点伤害{crit_text}"))
+            self.battle_system.is_skill_turn[character.id] = True
+        
+        if not target.is_alive():
+            self.message_queue.put(('log', f"  ✦ {target.name} 被击败了！"))
+    
+    def _enemy_turn(self, enemy):
         if not enemy.is_alive():
             return
         
-        alive_players = [c for c in battle.player_team if c.is_alive()]
+        alive_players = [c for c in self.battle_system.player_team if c.is_alive()]
         if not alive_players:
             return
         
@@ -708,129 +1063,336 @@ class GachaBattleApp:
         
         import random
         if random.random() < 0.3:
-            self.execute_skill_gui(battle, enemy, target, 'enemy')
-        else:
-            self.execute_attack_gui(battle, enemy, target, 'enemy')
-
-    def execute_attack_gui(self, battle, attacker, defender, unit_type):
-        import random
-        
-        base_damage = attacker.atk * 1.0
-        is_crit = random.random() < attacker.crit_rate
-        if is_crit:
-            base_damage *= attacker.crit_damage
-        
-        defense = defender.defense
-        reduction = defense / (defense + 100)
-        damage = max(1, int(base_damage * (1 - reduction)))
-        
-        defender.take_damage(damage)
-        
-        crit_text = " [暴击!]" if is_crit else ""
-        attacker_name = attacker.name
-        defender_name = defender.name
-        
-        if unit_type == 'player':
-            self.add_battle_log(f"  🔵 {attacker_name} 攻击 🔴 {defender_name}，造成 {damage} 点伤害{crit_text}")
-        else:
-            self.add_battle_log(f"  🔴 {attacker_name} 攻击 🔵 {defender_name}，造成 {damage} 点伤害{crit_text}")
-        
-        if not defender.is_alive():
-            self.add_battle_log(f"  ✦ {defender_name} 被击败了！")
-
-    def execute_skill_gui(self, battle, attacker, defender, unit_type):
-        import random
-        
-        if unit_type == 'player':
-            skill_mult = attacker.skill_damage
-            skill_name = attacker.skill_name
-        else:
             skill_mult = 1.5
             skill_name = "重击"
-        
-        base_damage = attacker.atk * skill_mult
-        is_crit = random.random() < attacker.crit_rate
-        if is_crit:
-            base_damage *= attacker.crit_damage
-        
-        defense = defender.defense
-        reduction = defense / (defense + 100)
-        damage = max(1, int(base_damage * (1 - reduction)))
-        
-        defender.take_damage(damage)
-        
-        crit_text = " [暴击!]" if is_crit else ""
-        attacker_name = attacker.name
-        defender_name = defender.name
-        
-        if unit_type == 'player':
-            self.add_battle_log(f"  🔵 {attacker_name} 使用 【{skill_name}】 对 🔴 {defender_name} 造成 {damage} 点伤害{crit_text}")
             
-            if '眩晕' in attacker.skill_effect:
-                if random.random() < 0.5:
-                    defender.add_debuff('stun', 1.0, 1)
-                    self.add_battle_log(f"  ✦ {defender_name} 被眩晕了！")
+            base_damage = enemy.atk * skill_mult
+            is_crit = random.random() < enemy.crit_rate
+            if is_crit:
+                base_damage *= enemy.crit_damage
             
-            if '降低目标速度' in attacker.skill_effect:
-                if '50%' in attacker.skill_effect:
-                    defender.add_debuff('speed', 0.5, 2)
-                    self.add_battle_log(f"  ✦ {defender_name} 速度降低50%，持续2回合！")
-                else:
-                    defender.add_debuff('speed', 0.3, 1)
-                    self.add_battle_log(f"  ✦ {defender_name} 速度降低30%，持续1回合！")
+            defense = target.defense
+            reduction = defense / (defense + 100)
+            damage = max(1, int(base_damage * (1 - reduction)))
             
-            if '防御提升' in attacker.skill_effect:
-                attacker.add_buff('defense', 0.5, 1)
-                self.add_battle_log(f"  ✦ {attacker_name} 防御提升50%，持续1回合！")
+            target.take_damage(damage)
+            
+            crit_text = " [暴击!]" if is_crit else ""
+            self.message_queue.put(('log', f"  {enemy.name} 使用 【{skill_name}】 对 {target.name} 造成 {damage} 点伤害{crit_text}"))
         else:
-            self.add_battle_log(f"  🔴 {attacker_name} 使用 【{skill_name}】 对 🔵 {defender_name} 造成 {damage} 点伤害{crit_text}")
+            base_damage = enemy.atk
+            is_crit = random.random() < enemy.crit_rate
+            if is_crit:
+                base_damage *= enemy.crit_damage
+            
+            defense = target.defense
+            reduction = defense / (defense + 100)
+            damage = max(1, int(base_damage * (1 - reduction)))
+            
+            target.take_damage(damage)
+            
+            crit_text = " [暴击!]" if is_crit else ""
+            self.message_queue.put(('log', f"  {enemy.name} 攻击 {target.name}，造成 {damage} 点伤害{crit_text}"))
         
-        if not defender.is_alive():
-            self.add_battle_log(f"  ✦ {defender_name} 被击败了！")
-
-    def end_battle_gui(self, result, battle):
-        self.root.after(0, lambda: self._show_battle_result(result))
-
-    def _show_battle_result(self, result):
-        if result == 'player_win':
-            self.battle_result_label.config(text="🎉 胜利！🎉", fg='green')
-            gems_reward = 200
-            gold_reward = 500
-            self.player.wins += 1
-        else:
-            self.battle_result_label.config(text="💀 战败... 💀", fg='red')
-            gems_reward = 50
-            gold_reward = 100
+        if not target.is_alive():
+            self.message_queue.put(('log', f"  ✦ {target.name} 被击败了！"))
+    
+    def _update_battle_display(self):
+        self.battle_canvas.delete('all')
         
-        self.player.gems += gems_reward
-        self.player.gold += gold_reward
-        self.player.battles_fought += 1
-        self.player.save()
+        width = self.battle_canvas.winfo_width()
+        height = self.battle_canvas.winfo_height()
         
-        self.add_battle_log(f"\n{'='*60}")
-        if result == 'player_win':
-            self.add_battle_log(f"               🎉  胜利！🎉")
-        else:
-            self.add_battle_log(f"               💀  战败... 💀")
-        self.add_battle_log(f"               获得 {gems_reward} 宝石")
-        self.add_battle_log(f"               获得 {gold_reward} 金币")
-        self.add_battle_log(f"{'='*60}\n")
+        if width < 100:
+            width = 1060
+            height = 500
         
-        for widget in self.battle_control_frame.winfo_children():
+        turn_text = f"第 {self.battle_system.turn} 回合" if hasattr(self.battle_system, 'turn') else "准备中..."
+        self.battle_canvas.create_text(width/2, 30, text=turn_text,
+                                        fill=COLORS['gold'], font=FONTS['subtitle'])
+        
+        self.battle_canvas.create_text(100, 80, text="【我方】",
+                                        fill=COLORS['player_blue'], font=FONTS['heading'])
+        
+        card_size = 100
+        spacing = 140
+        start_x = 50
+        
+        for i, char in enumerate(self.battle_system.player_team):
+            x = start_x + i * spacing
+            y = 120
+            
+            rarity_color = RARITY_COLORS.get(char.rarity, COLORS['text_dark'])
+            
+            RoundedWidget.create_rounded_rect(
+                self.battle_canvas, x, y, x + card_size, y + card_size + 45,
+                radius=12, fill=COLORS['bg_medium'], outline=rarity_color, width=2
+            )
+            
+            self.battle_canvas.create_text(
+                x + card_size/2, y + 15,
+                text=char.name, fill='white', font=FONTS['normal_bold']
+            )
+            
+            self.battle_canvas.create_text(
+                x + card_size/2, y + 45,
+                text=f"ATK:{char.atk}\nDEF:{char.defense}\nSPD:{char.speed}",
+                fill=COLORS['text'], font=FONTS['tiny'], justify='center'
+            )
+            
+            hp_percent = char.current_hp / char.max_hp if char.max_hp > 0 else 0
+            hp_color = COLORS['hp_green'] if hp_percent > 0.5 else (COLORS['hp_yellow'] if hp_percent > 0.25 else COLORS['hp_red'])
+            
+            self.battle_canvas.create_rectangle(
+                x + 10, y + card_size + 5,
+                x + card_size - 10, y + card_size + 20,
+                fill=COLORS['bg_dark'], outline=''
+            )
+            
+            hp_width = max(0, (card_size - 20) * hp_percent)
+            self.battle_canvas.create_rectangle(
+                x + 10, y + card_size + 5,
+                x + 10 + hp_width, y + card_size + 20,
+                fill=hp_color, outline=''
+            )
+            
+            self.battle_canvas.create_text(
+                x + card_size/2, y + card_size + 32,
+                text=f"{max(0, char.current_hp)}/{char.max_hp}",
+                fill=COLORS['text'], font=FONTS['tiny']
+            )
+            
+            if not char.is_alive():
+                self.battle_canvas.create_text(
+                    x + card_size/2, y + card_size/2,
+                    text="💀", font=('Microsoft YaHei UI', 20)
+                )
+        
+        self.battle_canvas.create_text(width - 100, 80, text="【敌方】",
+                                        fill=COLORS['enemy_red'], font=FONTS['heading'])
+        
+        enemy_start_x = width - 400
+        for i, enemy in enumerate(self.battle_system.enemy_team):
+            x = enemy_start_x + i * spacing
+            y = 120
+            
+            RoundedWidget.create_rounded_rect(
+                self.battle_canvas, x, y, x + card_size, y + card_size + 45,
+                radius=12, fill=COLORS['bg_medium'], outline=COLORS['enemy_red'], width=2
+            )
+            
+            self.battle_canvas.create_text(
+                x + card_size/2, y + 15,
+                text=enemy.name, fill='white', font=FONTS['normal_bold']
+            )
+            
+            self.battle_canvas.create_text(
+                x + card_size/2, y + 45,
+                text=f"ATK:{enemy.atk}\nDEF:{enemy.defense}\nSPD:{enemy.speed}",
+                fill=COLORS['text'], font=FONTS['tiny'], justify='center'
+            )
+            
+            hp_percent = enemy.current_hp / enemy.max_hp if enemy.max_hp > 0 else 0
+            hp_color = COLORS['hp_green'] if hp_percent > 0.5 else (COLORS['hp_yellow'] if hp_percent > 0.25 else COLORS['hp_red'])
+            
+            self.battle_canvas.create_rectangle(
+                x + 10, y + card_size + 5,
+                x + card_size - 10, y + card_size + 20,
+                fill=COLORS['bg_dark'], outline=''
+            )
+            
+            hp_width = max(0, (card_size - 20) * hp_percent)
+            self.battle_canvas.create_rectangle(
+                x + 10, y + card_size + 5,
+                x + 10 + hp_width, y + card_size + 20,
+                fill=hp_color, outline=''
+            )
+            
+            self.battle_canvas.create_text(
+                x + card_size/2, y + card_size + 32,
+                text=f"{max(0, enemy.current_hp)}/{enemy.max_hp}",
+                fill=COLORS['text'], font=FONTS['tiny']
+            )
+            
+            if not enemy.is_alive():
+                self.battle_canvas.create_text(
+                    x + card_size/2, y + card_size/2,
+                    text="💀", font=('Microsoft YaHei UI', 20)
+                )
+    
+    def _show_battle_end(self, result):
+        for widget in self.main_container.winfo_children():
             widget.destroy()
         
-        tk.Button(self.battle_control_frame, text="返回主菜单", command=self.show_main_menu, font=("Arial", 12, "bold"), width=15).pack(pady=5)
+        end_frame = tk.Frame(self.main_container, bg=COLORS['bg_dark'])
+        end_frame.place(relx=0.5, rely=0.5, anchor='center')
+        
+        if result == 'player_win':
+            result_text = "🎉 胜利！🎉"
+            result_color = COLORS['success']
+        else:
+            result_text = "💀 战败... 💀"
+            result_color = COLORS['error']
+        
+        tk.Label(end_frame, text=result_text, font=FONTS['title'],
+                fg=result_color, bg=COLORS['bg_dark']).pack(pady=30)
+        
+        stats_frame = tk.Frame(end_frame, bg=COLORS['bg_medium'])
+        stats_frame.pack(pady=20)
+        
+        tk.Label(stats_frame, text=f"战斗记录: {self.player.wins}胜 / {self.player.battles_fought}战",
+                font=FONTS['heading'], fg=COLORS['text'], bg=COLORS['bg_medium']).pack(pady=15)
+        
+        tk.Label(stats_frame, text=f"宝石: {self.player.gems:,} | 金币: {self.player.gold:,}",
+                font=FONTS['normal'], fg=COLORS['gold'], bg=COLORS['bg_medium']).pack(pady=10)
+        
+        btn_frame = tk.Frame(end_frame, bg=COLORS['bg_dark'])
+        btn_frame.pack(pady=30)
+        
+        tk.Button(
+            btn_frame,
+            text="再次战斗",
+            font=FONTS['button_large'],
+            bg=COLORS['accent'],
+            fg='white',
+            width=15,
+            relief='flat',
+            cursor='hand2',
+            command=lambda: self.show_page('battle')
+        ).pack(side='left', padx=20)
+        
+        tk.Button(
+            btn_frame,
+            text="返回主菜单",
+            font=FONTS['button_large'],
+            bg=COLORS['bg_light'],
+            fg='white',
+            width=15,
+            relief='flat',
+            cursor='hand2',
+            command=lambda: self.show_page('main_menu')
+        ).pack(side='left', padx=20)
+    
+    def _process_queue(self):
+        try:
+            while True:
+                msg_type, data = self.message_queue.get_nowait()
+                
+                if msg_type == 'log':
+                    self.battle_log.insert('end', data + '\n')
+                    self.battle_log.see('end')
+                elif msg_type == 'update_display':
+                    self._update_battle_display()
+                    self.update_resources()
+                elif msg_type == 'battle_end':
+                    self._show_battle_end(data)
+        except queue.Empty:
+            pass
+        
+        self.root.after(100, self._process_queue)
+    
+    def _show_collection_page(self):
+        main_frame = tk.Frame(self.main_container, bg=COLORS['bg_dark'])
+        main_frame.pack(fill='both', expand=True)
+        
+        tk.Label(main_frame, text="📚 角色收藏", font=FONTS['title'],
+                fg=COLORS['gold'], bg=COLORS['bg_dark']).pack(pady=10)
+        
+        stats_frame = tk.Frame(main_frame, bg=COLORS['bg_medium'])
+        stats_frame.pack(fill='x', pady=10)
+        
+        total = len(self.player.characters)
+        ssr = len(self.player.get_characters_by_rarity('SSR'))
+        sr = len(self.player.get_characters_by_rarity('SR'))
+        r = len(self.player.get_characters_by_rarity('R'))
+        n = len(self.player.get_characters_by_rarity('N'))
+        
+        stats_text = f"总计: {total} 个角色  |  SSR: {ssr}  |  SR: {sr}  |  R: {r}  |  N: {n}"
+        tk.Label(stats_frame, text=stats_text, font=FONTS['heading'],
+                fg=COLORS['text'], bg=COLORS['bg_medium']).pack(pady=10)
+        
+        if not self.player.characters:
+            tk.Label(main_frame, text="还没有角色，快去抽卡吧！",
+                    font=FONTS['subtitle'], fg=COLORS['text_dark'], bg=COLORS['bg_dark']).pack(pady=50)
+        else:
+            container = tk.Frame(main_frame, bg=COLORS['bg_medium'])
+            container.pack(fill='both', expand=True)
+            
+            canvas = tk.Canvas(container, bg=COLORS['bg_medium'], highlightthickness=0)
+            scrollbar = ttk.Scrollbar(container, orient='vertical', command=canvas.yview)
+            scroll_frame = tk.Frame(canvas, bg=COLORS['bg_medium'])
+            
+            scroll_frame.bind(
+                "<Configure>",
+                lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
+            )
+            
+            canvas.create_window((0, 0), window=scroll_frame, anchor='nw', width=1040)
+            canvas.configure(yscrollcommand=scrollbar.set)
+            
+            canvas.pack(side='left', fill='both', expand=True)
+            scrollbar.pack(side='right', fill='y')
+            
+            rarity_order = ['SSR', 'SR', 'R', 'N']
+            sorted_chars = sorted(self.player.characters, key=lambda c: rarity_order.index(c.rarity))
+            
+            cols = 4
+            for i, char in enumerate(sorted_chars):
+                row = i // cols
+                col = i % cols
+                
+                card_frame = tk.Frame(scroll_frame, bg=COLORS['bg_dark'],
+                                      highlightbackground=RARITY_COLORS.get(char.rarity, COLORS['text']),
+                                      highlightthickness=3)
+                card_frame.grid(row=row, column=col, padx=20, pady=15, sticky='nsew')
+                
+                rarity_frame = tk.Frame(card_frame, bg=RARITY_COLORS.get(char.rarity, COLORS['text']))
+                rarity_frame.pack(fill='x')
+                tk.Label(rarity_frame, text=f"[{RARITY_NAMES.get(char.rarity, char.rarity)}]",
+                        font=FONTS['small'], fg='white',
+                        bg=RARITY_COLORS.get(char.rarity, COLORS['text'])).pack(pady=3)
+                
+                tk.Label(card_frame, text=char.name,
+                        font=FONTS['heading'], fg='white', bg=COLORS['bg_dark']).pack(pady=8)
+                
+                stats_frame = tk.Frame(card_frame, bg=COLORS['bg_dark'])
+                stats_frame.pack(pady=5)
+                tk.Label(stats_frame, text=f"HP: {char.max_hp}",
+                        font=FONTS['normal'], fg=COLORS['hp_green'], bg=COLORS['bg_dark']).grid(row=0, column=0, padx=10)
+                tk.Label(stats_frame, text=f"ATK: {char.atk}",
+                        font=FONTS['normal'], fg=COLORS['error'], bg=COLORS['bg_dark']).grid(row=0, column=1, padx=10)
+                tk.Label(stats_frame, text=f"DEF: {char.defense}",
+                        font=FONTS['normal'], fg=COLORS['player_blue'], bg=COLORS['bg_dark']).grid(row=1, column=0, padx=10)
+                tk.Label(stats_frame, text=f"SPD: {char.speed}",
+                        font=FONTS['normal'], fg=COLORS['gold'], bg=COLORS['bg_dark']).grid(row=1, column=1, padx=10)
+                
+                tk.Label(card_frame, text=f"暴击: {int(char.crit_rate*100)}% / {int(char.crit_damage*100)}%",
+                        font=FONTS['small'], fg=COLORS['text_dark'], bg=COLORS['bg_dark']).pack(pady=3)
+                
+                tk.Label(card_frame, text=f"技能: {char.skill_name}",
+                        font=FONTS['small'], fg=COLORS['accent'], bg=COLORS['bg_dark']).pack(pady=2)
+                tk.Label(card_frame, text=char.skill_effect,
+                        font=FONTS['tiny'], fg=COLORS['text_dark'], bg=COLORS['bg_dark'], wraplength=200).pack(pady=3)
+            
+            for i in range(cols):
+                scroll_frame.grid_columnconfigure(i, weight=1)
+        
+        tk.Button(
+            main_frame,
+            text="← 返回主菜单",
+            font=FONTS['normal'],
+            bg=COLORS['bg_medium'],
+            fg=COLORS['text'],
+            width=15,
+            relief='flat',
+            cursor='hand2',
+            command=lambda: self.show_page('main_menu')
+        ).pack(pady=15)
 
 
 def main():
     root = tk.Tk()
-    
-    try:
-        root.tk.call('tk', 'scaling', 1.0)
-    except:
-        pass
-    
-    app = GachaBattleApp(root)
+    app = MainApp(root)
     root.mainloop()
 
 
